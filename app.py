@@ -165,7 +165,15 @@ def create_repair_request():
     fields = {k: clean(data.get(k), 2000) for k in ("name", "email", "item", "category", "location", "details")}
     if not all(fields.values()) or "@" not in fields["email"]:
         return jsonify(error="Please complete all fields with a valid email address."), 400
-    row = RepairRequest(**fields)
+    user_id = None
+    header = request.headers.get("Authorization", "")
+    if header.startswith("Bearer "):
+        try:
+            payload = jwt.decode(header[7:], app.config["SECRET_KEY"], algorithms=["HS256"])
+            user_id = int(payload["sub"])
+        except Exception:
+            return jsonify(error="Your session is invalid. Please sign in again."), 401
+    row = RepairRequest(**fields, user_id=user_id)
     db.session.add(row)
     db.session.commit()
     return jsonify(message="Your repair request has been received.", request_id=row.id, status=row.status), 201
@@ -195,6 +203,70 @@ def community_join():
     db.session.add(row)
     db.session.commit()
     return jsonify(message="Your community interest has been saved.", id=row.id), 201
+
+
+@app.get("/api/marketplace")
+def marketplace():
+    query = MarketplaceItem.query.filter_by(status="available")
+    category = clean(request.args.get("category"), 80)
+    location = clean(request.args.get("location"), 160)
+    if category and category.lower() != "all":
+        query = query.filter(MarketplaceItem.category.ilike("%" + category + "%"))
+    if location:
+        query = query.filter(MarketplaceItem.location.ilike("%" + location + "%"))
+    rows = query.order_by(MarketplaceItem.created_at.desc()).limit(100).all()
+    return jsonify(items=[{"id": item.id, "title": item.title, "description": item.description,
+                           "category": item.category, "price_lkr": item.price_lkr,
+                           "location": item.location} for item in rows])
+
+
+@app.post("/api/marketplace")
+@token_required
+def create_marketplace_item(user):
+    data = request.get_json(silent=True) or {}
+    title = clean(data.get("title"), 160)
+    description = clean(data.get("description"), 2000)
+    category = clean(data.get("category"), 80)
+    location = clean(data.get("location"), 160)
+    try:
+        price = int(data.get("price_lkr"))
+    except (TypeError, ValueError):
+        price = -1
+    if not title or not category or not location or price < 0:
+        return jsonify(error="Enter a title, category, location, and a valid non-negative price."), 400
+    item = MarketplaceItem(owner_id=user.id, title=title, description=description,
+                           category=category, price_lkr=price, location=location)
+    db.session.add(item)
+    db.session.commit()
+    return jsonify(message="Your item has been listed.", item_id=item.id), 201
+
+
+def admin_required():
+    expected = os.environ.get("ADMIN_API_KEY", "")
+    supplied = request.headers.get("X-Admin-Key", "")
+    return bool(expected) and supplied == expected
+
+
+@app.get("/api/admin/pending-providers")
+def pending_providers():
+    if not admin_required():
+        return jsonify(error="Not authorised."), 401
+    rows = Provider.query.filter_by(verified=False).order_by(Provider.created_at.asc()).all()
+    return jsonify(items=[{"id": p.id, "business": p.business_name, "contact": p.contact_name,
+                           "email": p.email, "category": p.category, "location": p.location,
+                           "description": p.description} for p in rows])
+
+
+@app.post("/api/admin/providers/<int:provider_id>/verify")
+def verify_provider(provider_id):
+    if not admin_required():
+        return jsonify(error="Not authorised."), 401
+    provider = db.session.get(Provider, provider_id)
+    if not provider:
+        return jsonify(error="Provider not found."), 404
+    provider.verified = True
+    db.session.commit()
+    return jsonify(message="Provider verified.", provider_id=provider.id)
 
 
 @app.get("/api/my/repairs")
