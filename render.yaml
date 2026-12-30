@@ -14,5 +14,7 @@ services:
         generateValue: true
       - key: DATABASE_URL
         sync: false
+      - key: ADMIN_API_KEY
+        sync: false
       - key: CORS_ORIGINS
         value: https://sathiya63.github.io,https://repairloop-lk.onrender.com
