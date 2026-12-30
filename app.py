@@ -1,4 +1,5 @@
 import os
+import threading
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 
@@ -11,12 +12,26 @@ from werkzeug.security import check_password_hash, generate_password_hash
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 app = Flask(__name__, static_folder=BASE_DIR, static_url_path="")
 app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "dev-only-change-this-secret")
-database_url = os.environ.get("DATABASE_URL", "sqlite:///" + os.path.join(BASE_DIR, "repairloop.db"))
+
+# Vercel functions have a read-only application bundle. Use a temporary SQLite
+# file only as a clearly identified fallback; production data must use DATABASE_URL.
+database_url = os.environ.get("DATABASE_URL")
+if not database_url:
+    if os.environ.get("VERCEL"):
+        database_url = "sqlite:////tmp/repairloop-local.sqlite"
+        app.logger.warning("DATABASE_URL is not configured; using ephemeral /tmp SQLite. Data is not durable.")
+    else:
+        database_url = "sqlite:///" + os.path.join(BASE_DIR, "repairloop.db")
 if database_url.startswith("postgres://"):
     database_url = database_url.replace("postgres://", "postgresql://", 1)
 app.config["SQLALCHEMY_DATABASE_URI"] = database_url
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {"pool_pre_ping": True, "pool_recycle": 280}
+if database_url.startswith("sqlite:"):
+    app.config["SQLALCHEMY_ENGINE_OPTIONS"]["connect_args"] = {"check_same_thread": False, "timeout": 20}
 db = SQLAlchemy(app)
+_db_initialized = False
+_db_init_lock = threading.Lock()
 
 allowed_origins = os.environ.get("CORS_ORIGINS", "*").split(",")
 CORS(app, resources={r"/api/*": {"origins": allowed_origins}})
@@ -111,9 +126,28 @@ def home():
     return send_from_directory(BASE_DIR, "index.html")
 
 
+@app.before_request
+def initialize_database_for_api():
+    global _db_initialized
+    if not request.path.startswith("/api/") or _db_initialized:
+        return None
+    with _db_init_lock:
+        if not _db_initialized:
+            try:
+                db.create_all()
+                _db_initialized = True
+            except Exception:
+                db.session.rollback()
+                app.logger.exception("Database initialization failed")
+                return jsonify(error="Database is unavailable. Configure a persistent DATABASE_URL and redeploy."), 503
+    return None
+
+
 @app.get("/api/health")
 def health():
-    return jsonify(status="ok", service="RepairLoopLK API", time=datetime.now(timezone.utc).isoformat())
+    persistent = not app.config["SQLALCHEMY_DATABASE_URI"].startswith("sqlite:") or not os.environ.get("VERCEL")
+    return jsonify(status="ok", service="RepairLoopLK API", storage="persistent" if persistent else "ephemeral",
+                   time=datetime.now(timezone.utc).isoformat())
 
 
 @app.post("/api/auth/register")
@@ -286,10 +320,6 @@ def bad_request(_):
 def server_error(_):
     db.session.rollback()
     return jsonify(error="Something went wrong. Please try again later."), 500
-
-
-with app.app_context():
-    db.create_all()
 
 
 if __name__ == "__main__":
